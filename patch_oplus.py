@@ -5,7 +5,22 @@ Author: Google Deepmind Antigravity Pair Programmer
 """
 
 import os
+import shutil
 import sys
+
+def replace_same_len(data, target, repl_base, comment_pad=True):
+    """Replace target bytes in-place preserving exact archive byte length."""
+    if target not in data:
+        return data, False
+    pad_len = len(target) - len(repl_base)
+    if comment_pad:
+        assert pad_len >= 4, "Replacement too long for comment padding"
+        repl = repl_base + b"/*" + b"A" * (pad_len - 4) + b"*/"
+    else:
+        assert pad_len >= 0, "Replacement too long"
+        repl = repl_base + b" " * pad_len
+    assert len(repl) == len(target)
+    return data.replace(target, repl, 1), True
 
 def patch_app(app_dir):
     print(f"[*] Bat dau qua trinh va O+ Connect tai: {app_dir}")
@@ -59,25 +74,47 @@ def patch_app(app_dir):
             f.write(data)
         print("[+] Da luu ban va daemon/pantaChannelService.exe thanh cong")
 
-    # --- 3. Va resources/app.asar (SSID check) ---
+    # --- 3. Va resources/app.asar (SSID check + netfix.js Hotspot auto-recovery) ---
     asar_file = os.path.join(app_dir, "resources", "app.asar")
     if os.path.exists(asar_file):
         with open(asar_file, "rb") as f:
             asar_data = f.read()
 
-        target_chunk = b'try{T();let t=(await s.wifiConnections())[0].ssid;0===t.trim().length&&(l.info(E,"ssid get fail, use cmd!"),t=await this.getCurrentWiFiSSID(),console.error("ssid===1: "+t),l.info(E,"ssid is: "+t)),e(t)}catch(e){t(e)}}'
-        repl_base    = b'try{let n=await s.wifiConnections();let a=(n&&n[0]&&n[0].ssid)?n[0].ssid:"WLAN";e(a)}catch(n){e("WLAN")}'
+        changed = False
+        # 3.1 Main process getWifiSSID
+        t_main = b'try{T();let t=(await s.wifiConnections())[0].ssid;0===t.trim().length&&(l.info(E,"ssid get fail, use cmd!"),t=await this.getCurrentWiFiSSID(),console.error("ssid===1: "+t),l.info(E,"ssid is: "+t)),e(t)}catch(e){t(e)}}'
+        r_main = b'try{let n=await s.wifiConnections();let a=(n&&n[0]&&n[0].ssid)?n[0].ssid:"WLAN";e(a)}catch(n){e("WLAN")}'
+        asar_data, ok = replace_same_len(asar_data, t_main, r_main, comment_pad=True)
+        if ok:
+            print("[+] Da patch main getWifiSSID trong app.asar")
+            changed = True
 
-        pad_len = len(target_chunk) - len(repl_base) - 4
-        repl_chunk = repl_base + b"/*" + b"A" * pad_len + b"*/"
+        # 3.2 Renderer process getWifiSSID (home/index.vue)
+        t_ren = b'try{a();const V=await R.wifiConnections();let N=V[0].ssid;0===N.trim().length&&(n.info(Z,"ssid get fail, use cmd!"),N=await this.getCurrentWiFiSSID(),console.error(`ssid===1: ${N}`),n.info(Z,`ssid is: ${N}`)),A(N)}catch(err){V(err)}'
+        r_ren = b'try{let e=await R.wifiConnections();A(e&&e[0]&&e[0].ssid?e[0].ssid:"WLAN")}catch(e){A("WLAN")}'
+        asar_data, ok = replace_same_len(asar_data, t_ren, r_ren, comment_pad=True)
+        if ok:
+            print("[+] Da patch renderer getWifiSSID trong app.asar")
+            changed = True
 
-        if target_chunk in asar_data:
-            asar_data = asar_data.replace(target_chunk, repl_chunk)
+        # 3.3 Hook netfix.js vao app.whenReady()
+        t_hook = b'N.logger.info(w,"#init local Http# available port is "+e),'
+        r_hook = b'try{require(process.resourcesPath+"/netfix")}catch(_){};'
+        asar_data, ok = replace_same_len(asar_data, t_hook, r_hook, comment_pad=False)
+        if ok:
+            print("[+] Da gan hook netfix.js vao background.js")
+            changed = True
+
+        if changed:
             with open(asar_file, "wb") as f:
                 f.write(asar_data)
-            print("[+] Da patch getWifiSSID trong resources/app.asar thanh cong (Giu nguyen do dai file)")
-        else:
-            print("[i] Target getWifiSSID khong tim thay trong app.asar (co the da duoc patch)")
+
+    # Copy netfix.js vao resources/
+    src_netfix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "netfix.js")
+    dst_netfix = os.path.join(app_dir, "resources", "netfix.js")
+    if os.path.exists(src_netfix):
+        shutil.copy2(src_netfix, dst_netfix)
+        print("[+] Da cai dat netfix.js (Hotspot & Wi-Fi auto-recovery)")
 
     print("[*] Hoan tat toan bo cac buoc va loi cho O+ Connect!")
 

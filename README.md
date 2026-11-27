@@ -30,12 +30,14 @@ Dự án mở ra nhằm kêu gọi cộng đồng **Fork, đóng góp và cùng 
 oplus-connect-linux/
 ├── install.sh      # Script Bash cài đặt tự động 1-click
 ├── patch_oplus.py  # Script Python vá nhị phân PE & ASAR
+├── netfix.js       # Helper Node.js tự phục hồi kết nối khi đổi Wi-Fi / Hotspot
 ├── GUIDE.md        # Cẩm nang kỹ thuật kiến trúc, Reverse Engineering & Hướng dẫn phát triển
 └── README.md       # Tài liệu tổng quan dự án & Bắt đầu nhanh
 ```
 
-- **[`install.sh`](install.sh)**: Tự động phát hiện bộ cài đặt Windows, tạo Wine Prefix 64-bit sạch, giải nén trực tiếp PE Resource `103` (bỏ qua bẫy kiểm tra .NET Framework 4), gọi bộ vá lỗi nhị phân và tạo launcher cùng biểu tượng Menu ứng dụng (`.desktop`).
-- **[`patch_oplus.py`](patch_oplus.py)**: Thực hiện vá byte nhị phân chính xác trên file thực thi `pantaChannelService.exe`, chỉnh sửa bảng Import DLL và vá logic kiểm tra Wi-Fi trong `resources/app.asar`.
+- **[`install.sh`](install.sh)**: Tự động phát hiện bộ cài đặt Windows, tạo Wine Prefix 64-bit sạch, giải nén trực tiếp PE Resource `103` (bỏ qua bẫy kiểm tra .NET Framework 4), gọi bộ vá lỗi nhị phân và tạo launcher (`launch.sh` tự đồng bộ Gateway IP trước khi chạy) cùng biểu tượng Menu ứng dụng (`.desktop`).
+- **[`patch_oplus.py`](patch_oplus.py)**: Thực hiện vá byte nhị phân chính xác trên file thực thi `pantaChannelService.exe`, chỉnh sửa bảng Import DLL, vá `getWifiSSID()` (cả Main & Renderer) trong `resources/app.asar`, và gắn hook nạp `netfix.js`.
+- **[`netfix.js`](netfix.js)**: Helper chạy trong Electron Main Process, theo dõi đổi mạng/IP qua `/proc/net/route`, chủ động dọn phiên kết nối treo (`/stop_connection`) qua Named Pipe `\\.\pipe\dspipc`, thăm dò và tự kết nối lại tới Gateway IP khi dùng Hotspot điện thoại.
 - **[`GUIDE.md`](GUIDE.md)**: **Tài liệu cốt lõi dành cho Contributor & AI Agent**: Phân tích kiến trúc toàn hệ thống (Multi-process, OAF, Shared Memory EventBus), giao thức mạng (Senseless SDP, TCP socket), từng byte nhị phân đã vá (offset PE, opcode `ret 0xc3`), quy trình debug chuyên sâu và lộ trình các bài toán mở để cộng đồng cùng Fork và phát triển.
 
 ---
@@ -60,12 +62,18 @@ O+ Connect nguyên bản dành cho Windows 10/11 sử dụng nhiều API đặc 
   - *Kết quả:* Vô hiệu hóa hoàn toàn lệnh thăm dò phần cứng vô nghĩa trên Wine, giữ cho daemon sống vĩnh viễn, UDP EventBus trên cổng 46915 khởi tạo trơn tru và mã QR hiển thị tức thì.
 
 ### 4. Vá Kiểm tra Mạng Ngoại Tuyến trong `resources/app.asar`
-- **Vấn đề:** Trên Wine, thư viện `systeminformation` (`s.wifiConnections()`) trả về danh sách rỗng, khiến code JS truy cập `n[0].ssid` bị lỗi `TypeError`, đẩy giao diện vào chế độ Offline.
-- **Giải pháp:** Vá chuỗi nhị phân trong file ASAR, bổ sung fallback SSID mặc định (`"WLAN"`) với độ dài chuỗi (byte padding) được giữ nguyên tuyệt đối để không làm hỏng ASAR archive header.
+- **Vấn đề:** Trên Wine, thư viện `systeminformation` (`s.wifiConnections()`) trả về danh sách rỗng, khiến hàm `getWifiSSID()` ở **cả Main process và Vue Renderer (`home/index.vue`)** truy cập `n[0].ssid` bị lỗi `TypeError`, đẩy giao diện vào chế độ Offline hoặc lỗi khi mạng phục hồi (`onlineListener`).
+- **Giải pháp:** Vá chuỗi nhị phân tại cả 2 vị trí trong `resources/app.asar`, bổ sung fallback SSID mặc định (`"WLAN"`) với độ dài byte giữ nguyên tuyệt đối để không làm hỏng ASAR archive header.
 
 ### 5. Khắc phục Đơ Giao Diện trên Wayland & Màn Hình HiDPI
 - Tự động thêm cờ `--disable-gpu` để Electron GUI không bị xung đột bộ đệm OpenGL/Vulkan với XWayland.
 - Thêm `--force-device-scale-factor=2` (hoặc tùy biến) giúp giao diện hiển thị sắc nét trên màn hình 2K/4K.
+
+### 6. Tự động Phục hồi Kết nối khi Chuyển Wi-Fi <-> Hotspot (`netfix.js`)
+- **Vấn đề:** Khi chuyển từ Wi-Fi thường sang Hotspot điện thoại (hoặc ngược lại), socket TCP cũ của `pantaChannelService.exe` bị treo ở IP cũ khiến `devicespace.exe` chạm giới hạn phiên (`is_senseless_limit_reached_by_device: count:1, limit:1`), đồng thời `config.json` vẫn giữ IP cũ của điện thoại.
+- **Giải pháp:**
+  - Hook [`netfix.js`](netfix.js) vào `app.whenReady()` của Electron: theo dõi Default Gateway trên Linux (`Z:\proc\net\route` & `os.networkInterfaces()`), gọi `/stop_connection` qua `\\.\pipe\dspipc` để xả socket treo, thăm dò Gateway IP mới (`/probe_devices`), quét lại (`/discovery_query`) và gửi `/request_connection` khi thiết bị bị ngắt kết nối.
+  - Script `launch.sh` tự động đồng bộ IP cũ trong `config.json` (`devicesList`) sang Default Gateway hiện tại trước khi khởi động app.
 
 ---
 
@@ -129,8 +137,8 @@ Dự án này là bước khởi đầu chứng minh **OPPO PC Connect hoàn to�
 - [ ] **Đóng gói phân phối:**
   - Viết `PKGBUILD` đưa lên **AUR** cho người dùng Arch Linux / Manjaro.
   - Xây dựng gói **Flatpak** hoặc **AppImage** độc lập không phụ thuộc prefix bên ngoài.
-- [ ] **Hotspot Auto-Fix (Cải tiến ASAR UI):**
-  - Can thiệp vào file Vue.js renderer trong `app.asar` để khi kết nối mạng Hotspot, app tự lấy địa chỉ Default Gateway thay vì sử dụng IP cũ bị lưu trong cache danh sách thiết bị.
+- [x] **Hotspot Auto-Fix ([`netfix.js`](netfix.js) + `launch.sh` Gateway Sync):**
+  - Tự động xả socket TCP treo khi đổi Wi-Fi <-> Hotspot thông qua Named Pipe `\\.\pipe\dspipc`, đồng bộ Gateway IP mới và tự kết nối lại không cần khởi động lại ứng dụng.
 - [ ] **Linux System Tray & Khởi động cùng hệ thống:**
   - Viết một daemon nhỏ bằng Python/Qt để hiển thị System Tray icon trên GNOME/KDE, tự động thu nhỏ app xuống khay hệ thống.
 - [ ] **Giao thức kết nối qua USB (AOA / RNDIS):**

@@ -104,6 +104,42 @@ cat << EOF > "$LAUNCH_SCRIPT"
 #!/usr/bin/env bash
 export WINEPREFIX="$PREFIX_DIR"
 export WINEDEBUG=-all
+
+# Dong bo IP dien thoai cu trong config.json voi default gateway hien tai (ho tro Hotspot/doi mang)
+for CFG_FILE in "$PREFIX_DIR/drive_c/users/steamuser/AppData/Roaming/O+Connect/config.json" "$PREFIX_DIR/drive_c/users/\$USER/AppData/Roaming/O+Connect/config.json"; do
+    if [ -f "\$CFG_FILE" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "\$CFG_FILE" << 'PYEOF' 2>/dev/null || true
+import json, subprocess, sys
+
+cfg_path = sys.argv[1]
+try:
+    out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
+    gw = ""
+    for line in out.splitlines():
+        parts = line.split()
+        if "via" in parts:
+            gw = parts[parts.index("via") + 1]
+            break
+    if gw and gw.count(".") == 3:
+        gw_sub = gw.rsplit(".", 1)[0]
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        devs = cfg.get("devicesList", [])
+        changed = False
+        for d in devs:
+            old_ip = str(d.get("ip", "")).split(":")[0]
+            if old_ip and old_ip.count(".") == 3 and old_ip.rsplit(".", 1)[0] != gw_sub:
+                d["ip"] = f"{gw}:10152"
+                changed = True
+        if changed:
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent="\t", ensure_ascii=False)
+except Exception:
+    pass
+PYEOF
+    fi
+done
+
 cd "$APP_DIR"
 exec "$WINE_BIN" "O+Connect.exe" --force-device-scale-factor=2 --disable-gpu "\$@"
 EOF

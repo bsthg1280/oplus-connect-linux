@@ -13,8 +13,9 @@
    - [3.1 Bỏ qua bẫy cài đặt .NET Framework 4](#31-bỏ-qua-bẫy-cài-đặt-net-framework-4)
    - [3.2 Vô hiệu hóa Toast Notification](#32-vô-hiệu-hóa-toast-notification)
    - [3.3 Giải cứu pantaChannelService & Sửa lỗi Mã QR Trắng](#33-giải-cứu-pantachannelservice--sửa-lỗi-mã-qr-trắng)
-   - [3.4 Vá Logic Kiểm tra SSID trong app.asar](#34-vá-logic-kiểm-tra-ssid-trong-appasar)
+   - [3.4 Vá Logic Kiểm tra SSID (Main & Renderer) trong app.asar](#34-vá-logic-kiểm-tra-ssid-main--renderer-trong-appasar)
    - [3.5 Tương thích Wayland & HiDPI Scaling](#35-tương-thích-wayland--hidpi-scaling)
+   - [3.6 Tự động Phục hồi Kết nối Wi-Fi <-> Hotspot (`netfix.js` & Gateway Sync)](#36-tự-động-phục-hồi-kết-nối-wi-fi---hotspot-netfixjs--gateway-sync)
 4. [Hướng dẫn Môi trường Phát triển & Debug (Developer Workflow)](#4-hướng-dẫn-môi-trường-phát-triển--debug-developer-workflow)
 5. [Các Bài Toán Mở Kêu Gọi Cộng Đồng Fork & Giải Quyết (Roadmap for Forks)](#5-các-bài-toán-mở-kêu-gọi-cộng-đồng-fork--giải-quyết-roadmap-for-forks)
 
@@ -140,22 +141,20 @@ Thay vì thay thế toàn bộ, ta giữ nguyên tiến trình gốc nhưng **tr
 
 ---
 
-### 3.4 Vá Logic Kiểm tra SSID trong `app.asar`
-- **Nguyên nhân:** Trong file `resources/app.asar`, hàm lấy tên Wi-Fi:
+### 3.4 Vá Logic Kiểm tra SSID (Main & Renderer) trong `app.asar`
+- **Nguyên nhân:** Trong file `resources/app.asar`, hàm `getWifiSSID()` xuất hiện ở **cả Main Process và Vue Renderer (`home/index.vue`)**:
   ```javascript
   let t = (await s.wifiConnections())[0].ssid;
   ```
-  Trên môi trường Wine, lệnh gọi hệ thống của thư viện `systeminformation` trả về danh sách rỗng (`[]`). Lệnh truy cập thuộc tính `.ssid` ném lỗi `TypeError: Cannot read properties of undefined (reading 'ssid')`, khiến ứng dụng tự chuyển sang chế độ Offline (mất mạng).
+  Trên môi trường Wine, lệnh gọi hệ thống của thư viện `systeminformation` trả về danh sách rỗng (`[]`). Lệnh truy cập thuộc tính `.ssid` ném lỗi `TypeError: Cannot read properties of undefined (reading 'ssid')`, khiến cả khi khởi động lẫn khi mạng phục hồi (`onlineListener`) ứng dụng đều báo lỗi và tự đẩy về trạng thái Offline.
 - **Kỹ thuật vá In-place:**
-  Vì đây là file ASAR (Archive nhị phân có index lưu offset cố định), nếu độ dài file bị thay đổi dù chỉ 1 byte thì toàn bộ ASAR archive sẽ bị hỏng header:
-  - **Chuỗi gốc (217 bytes):**
-    ```javascript
-    try{T();let t=(await s.wifiConnections())[0].ssid;0===t.trim().length&&(l.info(E,"ssid get fail, use cmd!"),t=await this.getCurrentWiFiSSID(),console.error("ssid===1: "+t),l.info(E,"ssid is: "+t)),e(t)}catch(e){t(e)}}
-    ```
-  - **Chuỗi thay thế (đúng 217 bytes với comment padding):**
-    ```javascript
-    try{let n=await s.wifiConnections();let a=(n&&n[0]&&n[0].ssid)?n[0].ssid:"WLAN";e(a)}catch(n){e("WLAN")}/*AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*/
-    ```
+  Vì đây là file ASAR (Archive nhị phân có index lưu offset cố định), mọi bản vá in-place đều phải dùng hàm `replace_same_len()` để giữ nguyên tổng kích thước byte tuyệt đối:
+  1. **Main Process (217 bytes):**
+     - Gốc: `try{T();let t=(await s.wifiConnections())[0].ssid;...`
+     - Vá: trả về `"WLAN"` làm fallback kèm comment padding `/*AAA...*/`.
+  2. **Renderer Process `home/index.vue` (232 bytes):**
+     - Gốc: `try{a();const V=await R.wifiConnections();let N=V[0].ssid;...`
+     - Vá: `try{let e=await R.wifiConnections();A(e&&e[0]&&e[0].ssid?e[0].ssid:"WLAN")}catch(e){A("WLAN")}/*...*/`
 
 ---
 
@@ -164,6 +163,19 @@ Thay vì thay thế toàn bộ, ta giữ nguyên tiến trình gốc nhưng **tr
 - Cờ bắt buộc khi khởi chạy:
   - `--disable-gpu`: Chuyển sang phần mềm render phần khung giao diện Electron (không ảnh hưởng đến luồng giải mã video của service stream).
   - `--force-device-scale-factor=2`: Scale giao diện 2x rõ nét trên màn hình 2K/4K.
+
+---
+
+### 3.6 Tự động Phục hồi Kết nối Wi-Fi <-> Hotspot (`netfix.js` & Gateway Sync)
+- **Nguyên nhân sâu xa khi chuyển từ Wi-Fi sang Hotspot (và ngược lại):**
+  1. **Socket TCP "zombie" & Giới hạn phiên (`limit:1`):** Khi đổi mạng trên Linux (`wlp1s0` đổi IP từ LAN sang Hotspot), 3 socket TCP cũ trong `pantaChannelService.exe` vẫn kẹt ở trạng thái `ESTABLISHED` gắn với IP cũ. Dù `devicespace.exe` nhận được gói `SENSELESS-ACK` từ điện thoại ở IP Gateway mới, chính sách kết nối từ chối thiết lập phiên mới với log `[connection_policy]is_senseless_limit_reached_by_device: limit reached, device_type:PHONE, count:1, limit:1`. Ngoài ra, việc `kill` thẳng `pantaChannelService.exe` sẽ khiến `devicespace.exe` thoát theo (`Process exited with code: 1 we will exit and restart by service`).
+  2. **Cache IP cũ trong `config.json`:** Giao diện đọc `devicesList` lưu IP cũ (ví dụ `192.168.1.9:10152`), nên gửi `/probe_devices` nhầm subnet thay vì Default Gateway của Hotspot.
+- **Giải pháp tự động hóa 2 lớp (`patch_oplus.py` + `netfix.js` + `launch.sh`):**
+  1. **Hook `app.whenReady()` trong `app.asar` (`58 bytes` in-place):** Thay lời gọi log `#init local Http#` bằng `try{require(process.resourcesPath+"/netfix")}catch(_){};` (kết thúc bằng `;` + space padding để giữ nguyên byte và tránh SyntaxError trước chuỗi `H.set`).
+  2. **Helper [`netfix.js`](netfix.js):** Đọc trực tiếp bảng định tuyến Linux qua Wine (`Z:\proc\net\route`) kết hợp `os.networkInterfaces()`. Khi phát hiện đổi IP/Gateway hoặc mất kết nối:
+     - Gọi `/stop_connection` (`add_blacklist: 0`) tới Named Pipe `\\.\pipe\dspipc` để yêu cầu `devicespace.exe` & `pantaChannelService.exe` xả sạch socket TCP cũ một cách an toàn mà không làm chết daemon.
+     - Gửi `/probe_devices` trỏ thẳng tới Default Gateway cổng `10152`, sau đó `/discovery_query` (`{"is":5}`) và tự gửi `/request_connection` (dùng khóa `snake_case`) nếu thiết bị chưa kết nối.
+  3. **Pre-launch Gateway Sync trong `launch.sh`:** Trước khi khởi động `O+Connect.exe`, chạy Python đọc `ip -4 route show default` và cập nhật trước các IP khác subnet trong `config.json` (`devicesList`) sang `<gateway>:10152`.
 
 ---
 
@@ -211,9 +223,8 @@ WINEDEBUG=+relay,+seh,+loaddll wine O+Connect.exe 2>&1 | grep -iE "fail|error|cr
 
 Chúng tôi rất mong muốn cộng đồng mã nguồn mở cùng tham gia giải quyết 4 bài toán kỹ thuật còn lại:
 
-### 🧩 Bài toán 1: Tự động cập nhật Gateway IP khi dùng Hotspot (Ưu tiên cao)
-- **Vấn đề hiện tại:** Khi máy tính kết nối vào Hotspot phát từ điện thoại, Android drop gói UDP Multicast discovery. Đồng thời giao diện Vue (`render.log`) bị cache IP Wi-Fi cũ (`192.168.1.5`) thay vì IP Gateway Hotspot mới (`192.168.154.218`), dẫn đến lỗi Timeout sau 5s khi bấm kết nối.
-- **Hướng giải quyết:** Chỉnh sửa file JavaScript renderer trong `app.asar`, bổ sung cơ chế kiểm tra: nếu không tìm thấy thiết bị qua Senseless SDP, tự động lấy địa chỉ Default Gateway hiện tại của máy tính (`ip route | grep default`) và thử mở socket tới Gateway IP cổng `10152`.
+### ✅ Bài toán 1: Tự động cập nhật Gateway IP & Phục hồi kết nối khi dùng Hotspot (Đã giải quyết)
+- **Đã triển khai:** [`netfix.js`](netfix.js) (nạp từ `resources/` qua hook `app.asar` trong `patch_oplus.py`) kết hợp pre-sync `config.json` trong `launch.sh` và bản vá kép `getWifiSSID()` cho Main & Renderer. Hiện đã tự xả socket zombie qua `/stop_connection`, probe Default Gateway và tự kết nối lại khi chuyển giữa Wi-Fi thường và Hotspot điện thoại.
 
 ### 🧩 Bài toán 2: Viết Linux Native System Tray & Tự khởi động
 - **Mục tiêu:** Tạo một daemon nhỏ bằng **Python (PyQt/Pyside)** hoặc **Rust** chạy ở khay hệ thống Linux (System Tray):
